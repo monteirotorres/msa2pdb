@@ -666,93 +666,26 @@ def write_scores_table(path: str, rows: List[dict]) -> None:
             fh.write("\t".join(str(r[c]) for c in cols) + "\n")
 
 
-def _interpolate_palette(hex_colors: Sequence[str], n: int
-                        ) -> List[Tuple[float, float, float]]:
-    """Interpola linearmente (em RGB) as ancoras da paleta em n amostras."""
-    rgbs = [_hex_to_rgb01(c) for c in hex_colors]
-    m = len(rgbs)
-    if m == 1 or n <= 1:
-        return [rgbs[0]] * max(n, 1)
-    out: List[Tuple[float, float, float]] = []
-    for i in range(n):
-        t = i / (n - 1) * (m - 1)
-        lo = int(math.floor(t))
-        hi = min(lo + 1, m - 1)
-        f = t - lo
-        out.append(tuple(rgbs[lo][k] * (1 - f) + rgbs[hi][k] * f for k in range(3)))
-    return out
+def _pymol_ramp_line(colors: Sequence[str], obj: str,
+                     score_lo: float, score_hi: float) -> str:
+    """Comando ramp_new: barra de cor NATIVA do PyMOL.
 
-
-def _pymol_scale_bar_block(colors: Sequence[str], obj: str, chain: str,
-                           score_lo: float, score_hi: float, metric: str) -> str:
-    """Bloco Python embutido no .pml que desenha uma barra de escala (CGO).
-
-    A barra usa as cores da paleta (mesmo gradiente da estrutura) e recebe
-    rotulos com os escores minimo, medio e maximo efetivamente observados.
-    E um objeto de cena: posiciona-se a esquerda da molecula, dimensionado
-    pela extensao dela.
+    O ramp e uma legenda fixa na tela (rodape), que nao gira com a molecula.
+    As ancoras da paleta sao distribuidas uniformemente entre o escore minimo
+    e maximo mostrados; o PyMOL interpola as cores entre elas.
     """
-    ramp = _interpolate_palette(colors, 48)
-    cols_literal = ", ".join(f"({r:.4f},{g:.4f},{b:.4f})" for r, g, b in ramp)
-    lo = f"{score_lo:.2f}"
-    mid = f"{(score_lo + score_hi) / 2.0:.2f}"
-    hi = f"{score_hi:.2f}"
-    title = f"conservacao ({metric})"
-    return f'''python
-from pymol import cmd
-from pymol.cgo import CYLINDER
-
-_cols = [{cols_literal}]
-# posiciona a barra em espaco de TELA: usa os eixos da camera (get_view) para
-# que ela apareca vertical e a esquerda, seja qual for a orientacao da molecula.
-_v = cmd.get_view()
-_R = _v[0:9]
-_cen = _v[12:15]
-_rt = (_R[0], _R[3], _R[6])   # direita da tela em coords do modelo
-_up = (_R[1], _R[4], _R[7])   # cima da tela
-_tv = (_R[2], _R[5], _R[8])   # em direcao ao observador
-(_x0, _y0, _z0), (_x1, _y1, _z1) = cmd.get_extent("{obj} and chain {chain}")
-_diag = ((_x1 - _x0) ** 2 + (_y1 - _y0) ** 2 + (_z1 - _z0) ** 2) ** 0.5
-_r0 = 0.5 * _diag                 # "raio" da molecula
-_rad = 0.025 * _diag + 0.6        # raio dos cilindros da barra
-_len = 1.3 * _r0                  # comprimento (vertical) da barra
-_off = 1.05 * _r0                 # deslocamento para a esquerda
-_fwd = 1.2 * _r0                  # deslocamento para a frente
-
-
-def _pt(off_r, f):
-    s = (f - 0.5) * _len
-    return [_cen[k] - _rt[k] * off_r + _up[k] * s + _tv[k] * _fwd for k in range(3)]
-
-
-_n = len(_cols)
-# barra = pilha de cilindros; cada CYLINDER interpola a cor entre suas pontas
-_bar = []
-for _i in range(_n - 1):
-    _pa = _pt(_off, _i / (_n - 1))
-    _pb = _pt(_off, (_i + 1) / (_n - 1))
-    _r1, _g1, _b1 = _cols[_i]
-    _r2, _g2, _b2 = _cols[_i + 1]
-    _bar += [CYLINDER, _pa[0], _pa[1], _pa[2], _pb[0], _pb[1], _pb[2], _rad,
-             _r1, _g1, _b1, _r2, _g2, _b2]
-cmd.delete("conservation_bar")
-cmd.load_cgo(_bar, "conservation_bar")
-# rotulos (pseudoatomos) a esquerda da barra, nos extremos e no meio
-_offl = _off + _rad + 0.06 * _diag + 0.5
-cmd.delete("conservation_key")
-cmd.pseudoatom("conservation_key", pos=_pt(_offl, 0.0), label="{lo}")
-cmd.pseudoatom("conservation_key", pos=_pt(_offl, 0.5), label="{mid}")
-cmd.pseudoatom("conservation_key", pos=_pt(_offl, 1.0), label="{hi}")
-cmd.pseudoatom("conservation_key", pos=_pt(_offl, 1.12), label="{title}")
-cmd.hide("everything", "conservation_key")
-cmd.show("labels", "conservation_key")   # mantem so os rotulos visiveis
-cmd.set("label_size", 16)
-cmd.set("label_color", "black")
-cmd.set("label_outline_color", "white")
-# enquadra molecula + barra pelos pseudoatomos dos rotulos (a barra e CGO e nao
-# entra em selecao de atomos); a margem deixa espaco para o texto dos rotulos
-cmd.zoom("({obj} and chain {chain}) or conservation_key", buffer=0.18 * _diag)
-python end'''
+    n = len(colors)
+    if n == 1:
+        levels = [score_lo, score_hi]
+        rgbs = [colors[0], colors[0]]
+    else:
+        levels = [score_lo + (score_hi - score_lo) * i / (n - 1)
+                  for i in range(n)]
+        rgbs = list(colors)
+    lv = "[" + ", ".join(f"{x:.3f}" for x in levels) + "]"
+    cl = "[" + ", ".join("[%.4f, %.4f, %.4f]" % _hex_to_rgb01(c)
+                         for c in rgbs) + "]"
+    return f"ramp_new conservation_bar, {obj}, {lv}, {cl}"
 
 
 def write_pymol_script(path: str, pdb_name: str, chain: str, missing: float,
@@ -771,10 +704,11 @@ def write_pymol_script(path: str, pdb_name: str, chain: str, missing: float,
     ramp = "_".join(names)  # spectrum aceita nomes de cor unidos por '_'
     pml_base = os.path.basename(path)
     pse_base = os.path.splitext(pml_base)[0] + ".pse"
-    bar_block = ""
+    ramp_line = ""
     if scale_bar:
-        bar_block = _pymol_scale_bar_block(colors, obj, chain,
-                                           score_lo, score_hi, metric) + "\n"
+        # barra de cor nativa (ramp_new): legenda fixa na tela, nao gira
+        ramp_line = ("# barra de cor nativa (legenda fixa na tela)\n"
+                     + _pymol_ramp_line(colors, obj, score_lo, score_hi) + "\n")
     with open(path, "w") as fh:
         fh.write(f"""# Coloracao por conservacao ({metric}, paleta {palette}) - gerado por msa2pdb.py
 load {os.path.basename(pdb_name)}, {obj}
@@ -787,14 +721,14 @@ color grey70, {obj}
 # faixa de cor esticada sobre os escores observados ({score_lo:.2f}-{score_hi:.2f})
 spectrum b, {ramp}, {obj} and chain {chain} and b > {cutoff:.2f}, \
 minimum={b_lo:.3f}, maximum={b_hi:.3f}
-set cartoon_transparency, 0.0
+{ramp_line}set cartoon_transparency, 0.0
 bg_color white
 set ray_opaque_background, 0
 # superficie opcional:
 # show surface, {obj} and chain {chain}
 # set transparency, 0.3
 orient {obj} and chain {chain}
-{bar_block}# para gravar a sessao:  pymol -cq {pml_base} -d "save {pse_base}"
+# para gravar a sessao:  pymol -cq {pml_base} -d "save {pse_base}"
 """)
 
 
