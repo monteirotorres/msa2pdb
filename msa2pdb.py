@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-msa2pdb.py - projeta conservacao de um MSA no B-factor de uma estrutura PDB.
+msa2pdb.py - projeta variacao/conservacao de um MSA no B-factor de uma estrutura PDB.
 
 Calcula escores de conservacao por coluna do alinhamento, mapeia-os para os
 residuos de uma cadeia de um arquivo PDB e grava o resultado na coluna de
 B-factor, junto com scripts prontos de coloracao para PyMOL e ChimeraX.
+
+Por padrao projeta VARIACAO (1 - conservacao): as posicoes que variam recebem
+valores altos e as cores de destaque. Use --represent conservation para o
+inverso.
 
 Diferente do ConSurf, os escores NAO sao renormalizados pela distribuicao de
 escores da propria proteina: uma coluna e pontuada apenas pelo seu proprio
@@ -19,11 +23,12 @@ Em compensacao, cabe ao usuario julgar se o alinhamento tem diversidade
 suficiente para a pergunta - por isso o script imprime diagnosticos de
 redundancia (Neff, identidade media par-a-par) e emite avisos.
 
-O B-factor gravado e sempre o escore absoluto (comparavel entre proteinas).
-A visualizacao, porem, e relativa por padrao: o gradiente de cor e esticado
-sobre o intervalo de escores efetivamente observado na cadeia, para realcar
-as posicoes que variam (use --color-range absolute para a faixa fixa 0..1).
-A paleta e escolhida com --palette e os scripts trazem uma barra de escala.
+O B-factor gravado e sempre o escore absoluto (comparavel entre proteinas),
+seja de variacao (padrao) ou de conservacao (--represent). A visualizacao,
+porem, e relativa por padrao: o gradiente de cor e esticado sobre o intervalo
+de escores efetivamente observado na cadeia, para realcar as posicoes que
+variam (use --color-range absolute para a faixa fixa 0..1). A paleta e
+escolhida com --palette e os scripts trazem uma barra de escala.
 
 Dependencias: numpy. Nada mais. Para gerar a sessao .pse (--pse) e preciso ter
 o PyMOL instalado e acessivel na linha de comando.
@@ -630,10 +635,12 @@ def pick_query_sequence(names: Sequence[str], seqs: Sequence[str], mat: np.ndarr
 
 def write_pdb(in_path: str, out_path: str, chain: str,
               bfactors: Dict[Tuple[str, int, str], float],
-              missing: float, keep_others: bool) -> None:
+              missing: float, keep_others: bool,
+              score_label: str = "conservacao") -> None:
     with open(in_path, "r") as fin, open(out_path, "w") as fout:
         fout.write(
-            "REMARK 500 B-FACTOR SUBSTITUIDO POR ESCORE DE CONSERVACAO (msa2pdb.py)\n"
+            f"REMARK 500 B-FACTOR SUBSTITUIDO POR ESCORE DE "
+            f"{score_label.upper()} (msa2pdb.py)\n"
         )
         for line in fin:
             rec = line[:6]
@@ -667,7 +674,8 @@ def write_scores_table(path: str, rows: List[dict]) -> None:
 
 
 def _pymol_ramp_line(colors: Sequence[str], obj: str,
-                     score_lo: float, score_hi: float) -> str:
+                     score_lo: float, score_hi: float,
+                     bar_name: str = "conservation") -> str:
     """Comando ramp_new: barra de cor NATIVA do PyMOL.
 
     O ramp e uma legenda fixa na tela (rodape), que nao gira com a molecula.
@@ -685,13 +693,13 @@ def _pymol_ramp_line(colors: Sequence[str], obj: str,
     lv = "[" + ", ".join(f"{x:.3f}" for x in levels) + "]"
     cl = "[" + ", ".join("[%.4f, %.4f, %.4f]" % _hex_to_rgb01(c)
                          for c in rgbs) + "]"
-    return f"ramp_new conservation_bar, {obj}, {lv}, {cl}"
+    return f"ramp_new {bar_name}, {obj}, {lv}, {cl}"
 
 
 def write_pymol_script(path: str, pdb_name: str, chain: str, missing: float,
                        metric: str, palette: str, b_lo: float, b_hi: float,
                        score_lo: float, score_hi: float,
-                       scale_bar: bool) -> None:
+                       scale_bar: bool, represent: str = "conservacao") -> None:
     obj = os.path.splitext(os.path.basename(pdb_name))[0]
     cutoff = missing + 0.01
     colors = resolve_palette(palette)
@@ -708,9 +716,10 @@ def write_pymol_script(path: str, pdb_name: str, chain: str, missing: float,
     if scale_bar:
         # barra de cor nativa (ramp_new): legenda fixa na tela, nao gira
         ramp_line = ("# barra de cor nativa (legenda fixa na tela)\n"
-                     + _pymol_ramp_line(colors, obj, score_lo, score_hi) + "\n")
+                     + _pymol_ramp_line(colors, obj, score_lo, score_hi,
+                                        represent) + "\n")
     with open(path, "w") as fh:
-        fh.write(f"""# Coloracao por conservacao ({metric}, paleta {palette}) - gerado por msa2pdb.py
+        fh.write(f"""# Coloracao por {represent} ({metric}, paleta {palette}) - gerado por msa2pdb.py
 load {os.path.basename(pdb_name)}, {obj}
 hide everything
 show cartoon, {obj}
@@ -735,7 +744,7 @@ orient {obj} and chain {chain}
 def write_chimerax_script(path: str, pdb_name: str, chain: str, missing: float,
                           metric: str, palette: str, b_lo: float, b_hi: float,
                           score_lo: float, score_hi: float,
-                          scale_bar: bool) -> None:
+                          scale_bar: bool, represent: str = "conservacao") -> None:
     cutoff = missing + 0.01
     colors = resolve_palette(palette)
     ramp = ":".join(colors)  # ChimeraX aceita hex unidos por ':'
@@ -748,7 +757,7 @@ def write_chimerax_script(path: str, pdb_name: str, chain: str, missing: float,
         key_line = (f"key {' '.join(swatches)} pos 0.85,0.15 size 0.04,0.5 "
                     f"fontSize 14\n")
     with open(path, "w") as fh:
-        fh.write(f"""# Coloracao por conservacao ({metric}, paleta {palette}) - gerado por msa2pdb.py
+        fh.write(f"""# Coloracao por {represent} ({metric}, paleta {palette}) - gerado por msa2pdb.py
 open {os.path.basename(pdb_name)}
 hide atoms
 show cartoon
@@ -805,7 +814,8 @@ def render_pymol_session(pml_path: str, pse_path: str,
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Projeta conservacao de um MSA no B-factor de uma estrutura PDB.",
+        description="Projeta variacao/conservacao de um MSA no B-factor de uma "
+                    "estrutura PDB.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("-m", "--msa", required=True,
@@ -817,6 +827,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="prefixo dos arquivos de saida")
     p.add_argument("--metric", choices=sorted(METRICS), default="jsd",
                    help="metrica de conservacao")
+    p.add_argument("--represent", choices=["variation", "conservation"],
+                   default="variation",
+                   help="quantidade projetada no B-factor e nas cores: 'variation' "
+                        "(padrao; posicoes variaveis recebem valores altos) ou "
+                        "'conservation' (o inverso). As metricas medem conservacao; "
+                        "'variation' usa 1 - conservacao")
     p.add_argument("--weighting", choices=["henikoff", "cluster", "none"],
                    default="henikoff", help="ponderacao de sequencias")
     p.add_argument("--weight-threshold", type=float, default=0.8,
@@ -937,7 +953,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         weights = np.full(sub_mat.shape[0], 1.0 / sub_mat.shape[0])
 
     freqs, gap_frac = column_frequencies(sub_mat, weights)
-    scores = METRICS[args.metric](freqs)
+    conservation = METRICS[args.metric](freqs)  # sempre em [0,1], alto=conservado
+    # 'variation' inverte antes da penalidade de gap, para que colunas com muitos
+    # gaps sejam atenuadas em direcao a zero (baixo sinal) em ambos os modos
+    scores = 1.0 - conservation if args.represent == "variation" else conservation
     if not args.no_gap_penalty:
         scores = scores * (1.0 - gap_frac)
     occupancy = 1.0 - gap_frac
@@ -982,12 +1001,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "most_common_freq": "" if col is None else f"{most_common_freq[col]:.3f}",
         })
 
+    repr_pt = "variacao" if args.represent == "variation" else "conservacao"
     valid = np.array([float(r["score"]) for r in rows if r["score"] != "NA"])
     print(f"residuos pontuados: {n_scored}/{len(residues)}")
     if valid.size:
-        print(f"escore ({args.metric}): min {valid.min():.3f}  "
+        # colunas invariantes: conservacao ~1, ou seja variacao ~0
+        n_inv = int((valid <= 0.01).sum() if args.represent == "variation"
+                    else (valid >= 0.99).sum())
+        print(f"{repr_pt} ({args.metric}): min {valid.min():.3f}  "
               f"mediana {np.median(valid):.3f}  max {valid.max():.3f}  "
-              f"invariantes (>=0.99): {(valid >= 0.99).sum()}")
+              f"invariantes: {n_inv}")
 
     # --- saidas ------------------------------------------------------------
     pdb_out = f"{args.output_prefix}.pdb"
@@ -1012,12 +1035,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scale_bar = not args.no_scale_bar
 
     write_pdb(args.structure, pdb_out, chain, bfactors, args.missing,
-              not args.drop_other_chains)
+              not args.drop_other_chains, repr_pt)
     write_scores_table(tsv_out, rows)
     write_pymol_script(pml_out, pdb_out, chain, args.missing, args.metric,
-                       args.palette, b_lo, b_hi, score_lo, score_hi, scale_bar)
+                       args.palette, b_lo, b_hi, score_lo, score_hi, scale_bar,
+                       repr_pt)
     write_chimerax_script(cxc_out, pdb_out, chain, args.missing, args.metric,
-                          args.palette, b_lo, b_hi, score_lo, score_hi, scale_bar)
+                          args.palette, b_lo, b_hi, score_lo, score_hi, scale_bar,
+                          repr_pt)
     outputs = [pdb_out, tsv_out, pml_out, cxc_out]
 
     if args.pse:
