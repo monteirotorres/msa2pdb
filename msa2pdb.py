@@ -1003,14 +1003,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     repr_pt = "variacao" if args.represent == "variation" else "conservacao"
     valid = np.array([float(r["score"]) for r in rows if r["score"] != "NA"])
+    # residuos invariantes = coluna com um unico tipo de residuo (freq do
+    # dominante == 1). Deriva da composicao, nao do escore: 'jsd'/'blosum' nao
+    # levam a conservacao a 1.0, entao contar pelo escore subestimaria (ou daria
+    # zero). most_common_freq e a fracao ponderada do aminoacido dominante.
+    n_inv = sum(1 for r in rows
+                if r["score"] != "NA" and r["most_common_freq"] != ""
+                and float(r["most_common_freq"]) >= 0.999)
     print(f"residuos pontuados: {n_scored}/{len(residues)}")
     if valid.size:
-        # colunas invariantes: conservacao ~1, ou seja variacao ~0
-        n_inv = int((valid <= 0.01).sum() if args.represent == "variation"
-                    else (valid >= 0.99).sum())
         print(f"{repr_pt} ({args.metric}): min {valid.min():.3f}  "
               f"mediana {np.median(valid):.3f}  max {valid.max():.3f}  "
-              f"invariantes: {n_inv}")
+              f"residuos invariantes: {n_inv}")
 
     # --- saidas ------------------------------------------------------------
     pdb_out = f"{args.output_prefix}.pdb"
