@@ -717,7 +717,11 @@ def write_pymol_script(path: str, pdb_name: str, chain: str, missing: float,
         # barra de cor nativa (ramp_new): legenda fixa na tela, nao gira
         ramp_line = ("# barra de cor nativa (legenda fixa na tela)\n"
                      + _pymol_ramp_line(colors, obj, score_lo, score_hi,
-                                        represent) + "\n")
+                                        represent) + "\n"
+                     + "# nao ray-traceia a barra (mantem overlay 2D chapado)\n"
+                     + "set ray_color_ramps, 0\n"
+                     + f"# imagem SEM a barra:  disable {represent}; ray; "
+                       f"enable {represent}\n")
     with open(path, "w") as fh:
         fh.write(f"""# Coloracao por {represent} ({metric}, paleta {palette}) - gerado por msa2pdb.py
 load {os.path.basename(pdb_name)}, {obj}
