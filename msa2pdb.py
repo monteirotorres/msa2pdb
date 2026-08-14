@@ -714,14 +714,28 @@ def write_pymol_script(path: str, pdb_name: str, chain: str, missing: float,
     pse_base = os.path.splitext(pml_base)[0] + ".pse"
     ramp_line = ""
     if scale_bar:
-        # barra de cor nativa (ramp_new): legenda fixa na tela, nao gira
-        ramp_line = ("# barra de cor nativa (legenda fixa na tela)\n"
-                     + _pymol_ramp_line(colors, obj, score_lo, score_hi,
-                                        represent) + "\n"
-                     + "# nao ray-traceia a barra (mantem overlay 2D chapado)\n"
-                     + "set ray_color_ramps, 0\n"
-                     + f"# imagem SEM a barra:  disable {represent}; ray; "
-                       f"enable {represent}\n")
+        # barra de cor nativa (ramp_new): legenda fixa na tela, nao gira.
+        # ray_color_ramps=0 evita ray-tracear o gradiente no PyMOL oficial, mas
+        # NAO remove os rotulos; para uma imagem sem a barra e preciso desligar
+        # o objeto (gradiente + texto). O comando ray_nobar faz isso de uma vez.
+        # a legenda do ramp e um overlay 2D composto na gravacao do PNG, nao no
+        # buffer do ray; por isso ray_nobar salva o arquivo com o objeto ainda
+        # desligado e so entao o reabilita (mantendo a barra na tela).
+        ramp_line = (
+            "# barra de cor nativa (legenda fixa na tela)\n"
+            + _pymol_ramp_line(colors, obj, score_lo, score_hi, represent) + "\n"
+            + "set ray_color_ramps, 0\n"
+            + "python\n"
+            + "from pymol import cmd as _c\n"
+            + "def ray_nobar(filename, w=0, h=0):\n"
+            + f"    _c.disable('{represent}')\n"
+            + "    _c.ray(int(w), int(h))\n"
+            + "    _c.png(filename, dpi=-1)\n"
+            + f"    _c.enable('{represent}')\n"
+            + "_c.extend('ray_nobar', ray_nobar)\n"
+            + "python end\n"
+            + "# imagem SEM a barra (gradiente + texto):  ray_nobar figura.png, 1200, 900\n"
+            + f"# (ou manualmente:  disable {represent}; ray; png fig.png)\n")
     with open(path, "w") as fh:
         fh.write(f"""# Coloracao por {represent} ({metric}, paleta {palette}) - gerado por msa2pdb.py
 load {os.path.basename(pdb_name)}, {obj}
