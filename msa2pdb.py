@@ -30,6 +30,11 @@ de escores efetivamente observado na cadeia, para realcar as posicoes que
 variam (use --color-range absolute para a faixa fixa 0..1). A paleta e
 escolhida com --palette e os scripts trazem uma barra de escala.
 
+A estrutura de entrada pode ser PDB ou mmCIF (.cif); a saida sai no mesmo
+formato. Ha ainda o modo --color-only, que dispensa alinhamento e apenas gera
+um .pml colorindo a estrutura pela propria coluna de B-factor (util, p.ex.,
+para pintar pLDDT de modelos do AlphaFold com --palette plddt).
+
 Dependencias: numpy. Nada mais. Para gerar a sessao .pse (--pse) e preciso ter
 o PyMOL instalado e acessivel na linha de comando.
 
@@ -49,6 +54,13 @@ Exemplos:
 
     # paleta estilo seaborn e geracao da sessao .pse do PyMOL
     python msa2pdb.py -m aln.fa -s 1abc.pdb -c A --palette viridis --pse -o resultado
+
+    # entrada mmCIF (a saida tambem sai em .cif)
+    python msa2pdb.py -m aln.fa -s modelo.cif -c A -o resultado
+
+    # so colorir pela coluna de B-factor (sem alinhamento); ex.: pLDDT AlphaFold
+    python msa2pdb.py -s modelo.cif --color-only --palette plddt \\
+        --color-range absolute
 """
 
 from __future__ import annotations
@@ -150,6 +162,10 @@ PALETTES: Dict[str, List[str]] = {
     "spectral": ["#9e0142", "#e95c47", "#fdbf6f", "#ffffbe", "#bfe5a0", "#54aead", "#5e4fa2"],
     "vlag":     ["#2369bd", "#7896c1", "#bdc6d7", "#faf5f4", "#e1b9b6", "#c67875", "#a9373b"],
     "icefire":  ["#bde7db", "#4798ce", "#444282", "#1f1e1e", "#782c3f", "#e25f33", "#ffd4ac"],
+    # esquema de confianca pLDDT do AlphaFold (valor baixo -> alto):
+    # <50 laranja, 50-70 amarelo, 70-90 ciano, >90 azul. Use com
+    # --color-range absolute (--bfactor-scale 100) para os limiares corretos.
+    "plddt":    ["#ff7d45", "#ffdb13", "#65cbf3", "#0053d6"],
 }
 
 
@@ -478,6 +494,186 @@ def list_chains(path: str) -> List[str]:
     return chains
 
 
+# --- mmCIF ----------------------------------------------------------------
+
+def detect_structure_format(path: str) -> str:
+    """Devolve 'cif' ou 'pdb' pela extensao, com fallback pelo conteudo."""
+    low = path.lower()
+    if low.endswith((".cif", ".mmcif")):
+        return "cif"
+    if low.endswith((".pdb", ".ent")):
+        return "pdb"
+    try:
+        with open(path, "r") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return "pdb"
+    if "_atom_site." in head or head.lstrip().startswith("data_"):
+        return "cif"
+    return "pdb"
+
+
+def _cif_tokenize(line: str) -> List[str]:
+    """Separa uma linha de dados mmCIF em tokens, respeitando aspas simples/duplas."""
+    toks: List[str] = []
+    i, n = 0, len(line)
+    while i < n:
+        c = line[i]
+        if c in " \t":
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            i += 1
+            start = i
+            while i < n and line[i] != q:
+                i += 1
+            toks.append(line[start:i])
+            i += 1
+        else:
+            start = i
+            while i < n and line[i] not in " \t":
+                i += 1
+            toks.append(line[start:i])
+    return toks
+
+
+def _cif_quote(tok: str) -> str:
+    if tok == "":
+        return "."
+    if any(c.isspace() for c in tok) or tok[0] in "'\"":
+        return "'" + tok + "'"
+    return tok
+
+
+def _locate_cif_atom_site(lines: List[str]
+                          ) -> Tuple[Dict[str, int], List[str], int, int]:
+    """Acha o loop _atom_site. Devolve (tag->indice, tags, inicio, fim) das linhas
+    de dados (fim exclusivo)."""
+    n = len(lines)
+    i = 0
+    while i < n:
+        if lines[i].strip() == "loop_":
+            j = i + 1
+            loop_tags: List[str] = []
+            while j < n and lines[j].lstrip().startswith("_"):
+                loop_tags.append(lines[j].strip())
+                j += 1
+            if loop_tags and loop_tags[0].startswith("_atom_site."):
+                data_start = j
+                while j < n:
+                    s = lines[j].strip()
+                    if (s in ("", "#", "loop_") or s.startswith("_")
+                            or s.startswith("data_")):
+                        break
+                    j += 1
+                cols = {t: k for k, t in enumerate(loop_tags)}
+                return cols, loop_tags, data_start, j
+            i = j
+        else:
+            i += 1
+    return {}, [], 0, 0
+
+
+def _cif_col(cols: Dict[str, int], *names: str) -> Optional[int]:
+    for nm in names:
+        if nm in cols:
+            return cols[nm]
+    return None
+
+
+def _read_cif_atom_site(path: str) -> Tuple[Dict[str, int], List[List[str]]]:
+    with open(path, "r") as fh:
+        lines = fh.readlines()
+    cols, _tags, ds, de = _locate_cif_atom_site(lines)
+    rows = [_cif_tokenize(lines[k].rstrip("\n")) for k in range(ds, de)]
+    return cols, rows
+
+
+def read_cif_residues(path: str, chain: str) -> List[Residue]:
+    """Extrai residuos proteicos da cadeia pedida do primeiro modelo (mmCIF)."""
+    cols, rows = _read_cif_atom_site(path)
+    ci_chain = _cif_col(cols, "_atom_site.auth_asym_id", "_atom_site.label_asym_id")
+    ci_seq = _cif_col(cols, "_atom_site.auth_seq_id", "_atom_site.label_seq_id")
+    ci_comp = _cif_col(cols, "_atom_site.label_comp_id", "_atom_site.auth_comp_id")
+    ci_ins = _cif_col(cols, "_atom_site.pdbx_PDB_ins_code")
+    ci_alt = _cif_col(cols, "_atom_site.label_alt_id")
+    ci_model = _cif_col(cols, "_atom_site.pdbx_PDB_model_num")
+    if ci_chain is None or ci_seq is None or ci_comp is None:
+        return []
+    residues: List[Residue] = []
+    seen = set()
+    first_model: Optional[str] = None
+    for r in rows:
+        if max(ci_chain, ci_seq, ci_comp) >= len(r):
+            continue
+        if ci_model is not None and ci_model < len(r):
+            mdl = r[ci_model]
+            if first_model is None:
+                first_model = mdl
+            elif mdl != first_model:
+                continue
+        ch = r[ci_chain]
+        if ch != chain:
+            continue
+        comp = r[ci_comp].upper()
+        if comp not in THREE_TO_ONE:
+            continue
+        if ci_alt is not None and ci_alt < len(r) and r[ci_alt] not in (".", "?", "A"):
+            continue
+        try:
+            resseq = int(r[ci_seq])
+        except ValueError:
+            continue
+        icode = " "
+        if ci_ins is not None and ci_ins < len(r):
+            v = r[ci_ins]
+            icode = " " if v in (".", "?") else v
+        key = (ch, resseq, icode)
+        if key in seen:
+            continue
+        seen.add(key)
+        residues.append(Residue(ch, resseq, icode, comp))
+    return residues
+
+
+def list_chains_cif(path: str) -> List[str]:
+    cols, rows = _read_cif_atom_site(path)
+    ci_chain = _cif_col(cols, "_atom_site.auth_asym_id", "_atom_site.label_asym_id")
+    ci_model = _cif_col(cols, "_atom_site.pdbx_PDB_model_num")
+    if ci_chain is None:
+        return []
+    chains: List[str] = []
+    first_model: Optional[str] = None
+    for r in rows:
+        if ci_chain >= len(r):
+            continue
+        if ci_model is not None and ci_model < len(r):
+            m = r[ci_model]
+            if first_model is None:
+                first_model = m
+            elif m != first_model:
+                continue
+        ch = r[ci_chain]
+        if ch not in chains:
+            chains.append(ch)
+    return chains
+
+
+# --- interface unificada pdb/cif ------------------------------------------
+
+def structure_chains(path: str) -> List[str]:
+    if detect_structure_format(path) == "cif":
+        return list_chains_cif(path)
+    return list_chains(path)
+
+
+def read_structure_residues(path: str, chain: str) -> List[Residue]:
+    if detect_structure_format(path) == "cif":
+        return read_cif_residues(path, chain)
+    return read_pdb_residues(path, chain)
+
+
 # --------------------------------------------------------------------------
 # Alinhamento estrutura <-> sequencia do MSA
 # --------------------------------------------------------------------------
@@ -663,6 +859,69 @@ def write_pdb(in_path: str, out_path: str, chain: str,
                 fout.write(line)
 
 
+def write_cif(in_path: str, out_path: str, chain: str,
+              bfactors: Dict[Tuple[str, int, str], float],
+              missing: float, keep_others: bool,
+              score_label: str = "conservacao") -> None:
+    """Reescreve o B_iso_or_equiv do loop _atom_site (mmCIF), preservando o resto."""
+    with open(in_path, "r") as fin:
+        lines = fin.readlines()
+    cols, _tags, ds, de = _locate_cif_atom_site(lines)
+    ci_chain = _cif_col(cols, "_atom_site.auth_asym_id", "_atom_site.label_asym_id")
+    ci_seq = _cif_col(cols, "_atom_site.auth_seq_id", "_atom_site.label_seq_id")
+    ci_ins = _cif_col(cols, "_atom_site.pdbx_PDB_ins_code")
+    ci_b = _cif_col(cols, "_atom_site.B_iso_or_equiv")
+    if ci_b is None:
+        raise ValueError(
+            f"o mmCIF {in_path} nao tem coluna _atom_site.B_iso_or_equiv; "
+            "nao ha onde gravar os escores")
+    comment_written = False
+    with open(out_path, "w") as fout:
+        for idx, line in enumerate(lines):
+            if ds <= idx < de:
+                toks = _cif_tokenize(line.rstrip("\n"))
+                if len(toks) <= ci_b:
+                    fout.write(line)
+                    continue
+                ch = toks[ci_chain] if ci_chain is not None and ci_chain < len(toks) else ""
+                try:
+                    rs: Optional[int] = int(toks[ci_seq]) if (
+                        ci_seq is not None and ci_seq < len(toks)) else None
+                except ValueError:
+                    rs = None
+                ic = " "
+                if ci_ins is not None and ci_ins < len(toks):
+                    v = toks[ci_ins]
+                    ic = " " if v in (".", "?") else v
+                key = (ch, rs, ic)
+                if ch == chain and key in bfactors:
+                    toks[ci_b] = f"{bfactors[key]:.2f}"
+                elif ch != chain and not keep_others:
+                    continue  # dropa a linha (--drop-other-chains)
+                else:
+                    toks[ci_b] = f"{missing:.2f}"
+                fout.write(" ".join(_cif_quote(t) for t in toks) + "\n")
+            else:
+                fout.write(line)
+                if not comment_written and line.lstrip().startswith("data_"):
+                    fout.write(
+                        f"#\n# B-FACTOR SUBSTITUIDO POR ESCORE DE "
+                        f"{score_label.upper()} (msa2pdb.py)\n#\n")
+                    comment_written = True
+
+
+def write_structure(in_path: str, out_path: str, chain: str,
+                    bfactors: Dict[Tuple[str, int, str], float],
+                    missing: float, keep_others: bool,
+                    score_label: str = "conservacao") -> None:
+    if detect_structure_format(in_path) == "cif":
+        write_cif(in_path, out_path, chain, bfactors, missing, keep_others,
+                  score_label)
+    else:
+        write_pdb(in_path, out_path, chain, bfactors, missing, keep_others,
+                  score_label)
+
+
 def write_scores_table(path: str, rows: List[dict]) -> None:
     cols = ["msa_column", "chain", "resseq", "icode", "resname", "aa_struct",
             "aa_query", "score", "n_ungapped", "gap_fraction", "most_common_aa",
@@ -788,6 +1047,84 @@ view
 """)
 
 
+def write_color_only_pymol_script(path: str, struct_name: str, chain: str,
+                                  palette: str, color_range: str,
+                                  bfactor_scale: float, scale_bar: bool) -> None:
+    """Script .pml que colore a estrutura pela propria coluna de B-factor.
+
+    Nao usa alinhamento: le os valores de B-factor no PyMOL em tempo de execucao
+    e monta o spectrum + a barra de cor nativa (ramp_new). Com --color-range
+    absolute a faixa e 0..bfactor_scale (ex.: pLDDT 0..100); com relative usa o
+    min/max observado na cadeia.
+    """
+    obj = os.path.splitext(os.path.basename(struct_name))[0]
+    colors = resolve_palette(palette)
+    names = [f"m2p{i}" for i in range(len(colors))]
+    set_colors = "\n".join(
+        f"set_color {n}, [{r:.4f}, {g:.4f}, {b:.4f}]"
+        for n, c in zip(names, colors) for (r, g, b) in (_hex_to_rgb01(c),))
+    ramp = "_".join(names)
+    cols_list = "[" + ", ".join("[%.4f, %.4f, %.4f]" % _hex_to_rgb01(c)
+                                for c in colors) + "]"
+    abs_line = (f"_lo, _hi = 0.0, {bfactor_scale:.3f}\n"
+                if color_range == "absolute" else "")
+    pml_base = os.path.basename(path)
+    pse_base = os.path.splitext(pml_base)[0] + ".pse"
+
+    bar_block = ""
+    footer = ""
+    if scale_bar:
+        bar_block = (
+            "cmd.set('ray_color_ramps', 0)\n"
+            "_n = len(_cols)\n"
+            "_levels = [_lo + (_hi - _lo) * _k / (_n - 1) for _k in range(_n)]\n"
+            f"cmd.ramp_new('bfactor', '{obj}', _levels, _cols)\n"
+            "def ray_nobar(filename, w=0, h=0):\n"
+            "    cmd.disable('bfactor')\n"
+            "    cmd.ray(int(w), int(h))\n"
+            "    cmd.png(filename, dpi=-1)\n"
+            "    cmd.enable('bfactor')\n"
+            "cmd.extend('ray_nobar', ray_nobar)\n")
+        footer = ("# barra de cor nativa (legenda fixa na tela)\n"
+                  "# imagem SEM a barra:  ray_nobar figura.png, 1200, 900\n")
+
+    # o load usa caminho absoluto para funcionar de qualquer diretorio (o .pml
+    # nao copia a estrutura)
+    struct_load = os.path.abspath(struct_name)
+    header = (f"# Coloracao pela coluna de B-factor (paleta {palette}, faixa "
+              f"{color_range}) - gerado por msa2pdb.py --color-only\n"
+              f"load {struct_load}, {obj}\n"
+              "hide everything\n"
+              f"show cartoon, {obj}\n"
+              f"color grey70, {obj}\n"
+              f"# paleta '{palette}' (B-factor baixo -> alto)\n"
+              f"{set_colors}\n")
+    pyblock = (
+        "python\n"
+        "from pymol import cmd\n"
+        f'_sel = "{obj} and chain {chain} and polymer"\n'
+        f"_cols = {cols_list}\n"
+        "_vals = []\n"
+        'cmd.iterate(_sel, "_vals.append(b)", space={"_vals": _vals})\n'
+        "if not _vals:\n"
+        "    _vals = [0.0, 1.0]\n"
+        "_lo, _hi = min(_vals), max(_vals)\n"
+        f"{abs_line}"
+        "if _hi <= _lo:\n"
+        "    _hi = _lo + 1.0\n"
+        f'cmd.spectrum("b", "{ramp}", _sel, minimum=_lo, maximum=_hi)\n'
+        f"{bar_block}"
+        "python end\n")
+    tail = ("set cartoon_transparency, 0.0\n"
+            "bg_color white\n"
+            "set ray_opaque_background, 0\n"
+            f"orient {obj} and chain {chain}\n"
+            f"{footer}"
+            f'# para gravar a sessao:  pymol -cq {pml_base} -d "save {pse_base}"\n')
+    with open(path, "w") as fh:
+        fh.write(header + pyblock + tail)
+
+
 def render_pymol_session(pml_path: str, pse_path: str,
                          pymol_exe: str = "pymol") -> bool:
     """Executa o PyMOL headless para gravar a sessao .pse a partir do .pml.
@@ -833,16 +1170,25 @@ def render_pymol_session(pml_path: str, pse_path: str,
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Projeta variacao/conservacao de um MSA no B-factor de uma "
-                    "estrutura PDB.",
+                    "estrutura PDB/mmCIF.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("-m", "--msa", required=True,
-                   help="alinhamento em FASTA, Clustal ou Stockholm")
-    p.add_argument("-s", "--structure", required=True, help="arquivo PDB de entrada")
+    p.add_argument("-m", "--msa", default=None,
+                   help="alinhamento em FASTA, Clustal ou Stockholm "
+                        "(obrigatorio, exceto com --color-only)")
+    p.add_argument("-s", "--structure", required=True,
+                   help="arquivo de estrutura de entrada (PDB ou mmCIF/.cif)")
     p.add_argument("-c", "--chain", default=None,
                    help="cadeia a colorir (padrao: primeira cadeia com proteina)")
-    p.add_argument("-o", "--output-prefix", default="conservation",
-                   help="prefixo dos arquivos de saida")
+    p.add_argument("-o", "--output-prefix", default=None,
+                   help="prefixo dos arquivos de saida (padrao: "
+                        "'msa2pdb-conservation', ou 'msa2pdb-color-only' com "
+                        "--color-only)")
+    p.add_argument("--color-only", action="store_true",
+                   help="nao usa alinhamento: gera apenas um .pml que colore a "
+                        "estrutura pela propria coluna de B-factor com a paleta "
+                        "escolhida (ex.: pLDDT com --palette plddt --color-range "
+                        "absolute)")
     p.add_argument("--metric", choices=sorted(METRICS), default="jsd",
                    help="metrica de conservacao")
     p.add_argument("--represent", choices=["variation", "conservation"],
@@ -878,7 +1224,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="escala de cores dos scripts de visualizacao; sequenciais "
                         "(viridis, magma, plasma, inferno, cividis, turbo, rocket, "
                         "mako, flare, crest) ou divergentes (coolwarm, rdbu, spectral, "
-                        "vlag, icefire); sufixo _r inverte (ex.: viridis_r)")
+                        "vlag, icefire), alem de 'plddt' (AlphaFold); sufixo _r "
+                        "inverte (ex.: viridis_r)")
     p.add_argument("--pse", action="store_true",
                    help="executa o PyMOL headless para gerar tambem a sessao .pse")
     p.add_argument("--pymol", default="pymol", metavar="EXE",
@@ -894,19 +1241,12 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
-    resolve_palette(args.palette)  # valida cedo, antes do calculo pesado
-
-    names, seqs = read_alignment(args.msa)
-    mat = encode_alignment(seqs)
-    n_seqs, n_cols = mat.shape
-    print(f"MSA: {n_seqs} sequencias x {n_cols} colunas ({args.msa})")
-
+def run_color_only(args) -> int:
+    """Gera apenas o .pml que colore a estrutura pela coluna de B-factor."""
     chain = args.chain
     if chain is None:
-        for ch in list_chains(args.structure):
-            if read_pdb_residues(args.structure, ch):
+        for ch in structure_chains(args.structure):
+            if read_structure_residues(args.structure, ch):
                 chain = ch
                 break
         if chain is None:
@@ -915,11 +1255,69 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
         print(f"cadeia nao informada; usando '{chain}'")
 
-    residues = read_pdb_residues(args.structure, chain)
+    residues = read_structure_residues(args.structure, chain)
     if not residues:
         print(f"erro: cadeia '{chain}' nao contem residuos proteicos em "
               f"{args.structure}; cadeias disponiveis: "
-              f"{list_chains(args.structure)}", file=sys.stderr)
+              f"{structure_chains(args.structure)}", file=sys.stderr)
+        return 1
+    print(f"--color-only: {len(residues)} residuos na cadeia {chain} de "
+          f"{args.structure}")
+    print(f"coloracao pela coluna de B-factor (paleta {args.palette}, faixa "
+          f"{args.color_range})")
+
+    pml_out = f"{args.output_prefix}.pml"
+    write_color_only_pymol_script(pml_out, args.structure, chain, args.palette,
+                                  args.color_range, args.bfactor_scale,
+                                  not args.no_scale_bar)
+    outputs = [pml_out]
+    if args.pse:
+        pse_out = f"{args.output_prefix}.pse"
+        if render_pymol_session(pml_out, pse_out, args.pymol):
+            outputs.append(pse_out)
+    print("\nescrito: " + "\n         ".join(outputs))
+    print(f"\nabra com:  pymol {pml_out}")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    resolve_palette(args.palette)  # valida cedo, antes do calculo pesado
+
+    if args.output_prefix is None:
+        args.output_prefix = ("msa2pdb-color-only" if args.color_only
+                              else "msa2pdb-conservation")
+
+    if args.color_only:
+        return run_color_only(args)
+
+    if not args.msa:
+        print("erro: -m/--msa e obrigatorio (exceto com --color-only)",
+              file=sys.stderr)
+        return 1
+
+    names, seqs = read_alignment(args.msa)
+    mat = encode_alignment(seqs)
+    n_seqs, n_cols = mat.shape
+    print(f"MSA: {n_seqs} sequencias x {n_cols} colunas ({args.msa})")
+
+    chain = args.chain
+    if chain is None:
+        for ch in structure_chains(args.structure):
+            if read_structure_residues(args.structure, ch):
+                chain = ch
+                break
+        if chain is None:
+            print("erro: nenhuma cadeia com residuos proteicos encontrada",
+                  file=sys.stderr)
+            return 1
+        print(f"cadeia nao informada; usando '{chain}'")
+
+    residues = read_structure_residues(args.structure, chain)
+    if not residues:
+        print(f"erro: cadeia '{chain}' nao contem residuos proteicos em "
+              f"{args.structure}; cadeias disponiveis: "
+              f"{structure_chains(args.structure)}", file=sys.stderr)
         return 1
     struct_seq = "".join(r.aa for r in residues)
     print(f"estrutura: cadeia {chain}, {len(residues)} residuos")
@@ -1035,7 +1433,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"residuos invariantes: {n_inv}")
 
     # --- saidas ------------------------------------------------------------
-    pdb_out = f"{args.output_prefix}.pdb"
+    struct_ext = ".cif" if detect_structure_format(args.structure) == "cif" else ".pdb"
+    struct_out = f"{args.output_prefix}{struct_ext}"
     tsv_out = f"{args.output_prefix}_scores.tsv"
     pml_out = f"{args.output_prefix}.pml"
     cxc_out = f"{args.output_prefix}.cxc"
@@ -1056,16 +1455,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"{score_hi:.2f} (min/max observados)")
     scale_bar = not args.no_scale_bar
 
-    write_pdb(args.structure, pdb_out, chain, bfactors, args.missing,
-              not args.drop_other_chains, repr_pt)
+    write_structure(args.structure, struct_out, chain, bfactors, args.missing,
+                    not args.drop_other_chains, repr_pt)
     write_scores_table(tsv_out, rows)
-    write_pymol_script(pml_out, pdb_out, chain, args.missing, args.metric,
+    write_pymol_script(pml_out, struct_out, chain, args.missing, args.metric,
                        args.palette, b_lo, b_hi, score_lo, score_hi, scale_bar,
                        repr_pt)
-    write_chimerax_script(cxc_out, pdb_out, chain, args.missing, args.metric,
+    write_chimerax_script(cxc_out, struct_out, chain, args.missing, args.metric,
                           args.palette, b_lo, b_hi, score_lo, score_hi, scale_bar,
                           repr_pt)
-    outputs = [pdb_out, tsv_out, pml_out, cxc_out]
+    outputs = [struct_out, tsv_out, pml_out, cxc_out]
 
     if args.pse:
         pse_out = f"{args.output_prefix}.pse"
