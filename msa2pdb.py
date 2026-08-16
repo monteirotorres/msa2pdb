@@ -30,9 +30,9 @@ de escores efetivamente observado na cadeia, para realcar as posicoes que
 variam (use --color-range absolute para a faixa fixa 0..1). A paleta e
 escolhida com --palette e os scripts trazem uma barra de escala.
 
-A estrutura de entrada pode ser PDB ou mmCIF (.cif). Por padrao a saida sai em
-PDB (mmCIF e convertido); use --out-format same para manter o formato de
-entrada. Ha ainda o modo --color-only, que dispensa alinhamento e apenas gera
+A estrutura de entrada pode ser PDB ou mmCIF (.cif); por padrao a saida mantem o
+formato de entrada (use --out-format pdb para converter mmCIF em PDB). Ha ainda
+o modo --color-only, que dispensa alinhamento e apenas gera
 um .pml colorindo a estrutura pela propria coluna de B-factor (util, p.ex.,
 para pintar pLDDT de modelos do AlphaFold com --palette plddt).
 
@@ -1339,9 +1339,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "valores gravados no B-factor, apenas a coloracao")
     p.add_argument("--no-scale-bar", action="store_true",
                    help="nao desenha a barra de escala de cores nos scripts")
-    p.add_argument("--out-format", choices=["pdb", "same"], default="pdb",
-                   help="formato da estrutura de saida: 'pdb' (padrao; converte "
-                        "mmCIF em PDB) ou 'same' (mantem o formato de entrada)")
+    p.add_argument("--out-format", choices=["pdb", "same"], default="same",
+                   help="formato da estrutura de saida: 'same' (padrao; mantem o "
+                        "formato de entrada) ou 'pdb' (converte mmCIF em PDB)")
     return p
 
 
