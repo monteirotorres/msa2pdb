@@ -30,8 +30,9 @@ de escores efetivamente observado na cadeia, para realcar as posicoes que
 variam (use --color-range absolute para a faixa fixa 0..1). A paleta e
 escolhida com --palette e os scripts trazem uma barra de escala.
 
-A estrutura de entrada pode ser PDB ou mmCIF (.cif); a saida sai no mesmo
-formato. Ha ainda o modo --color-only, que dispensa alinhamento e apenas gera
+A estrutura de entrada pode ser PDB ou mmCIF (.cif). Por padrao a saida sai em
+PDB (mmCIF e convertido); use --out-format same para manter o formato de
+entrada. Ha ainda o modo --color-only, que dispensa alinhamento e apenas gera
 um .pml colorindo a estrutura pela propria coluna de B-factor (util, p.ex.,
 para pintar pLDDT de modelos do AlphaFold com --palette plddt).
 
@@ -910,13 +911,113 @@ def write_cif(in_path: str, out_path: str, chain: str,
                     comment_written = True
 
 
+def _pdb_atom_line(record: str, serial: int, atom: str, alt: str, resname: str,
+                   chain: str, resseq: int, icode: str, x: float, y: float,
+                   z: float, occ: float, bf: float, element: str) -> str:
+    """Monta uma linha ATOM/HETATM em colunas fixas do formato PDB."""
+    if len(atom) >= 4 or len(element) >= 2:
+        name = atom[:4].ljust(4)
+    else:
+        name = (" " + atom).ljust(4)
+    alt = " " if alt in ("", ".", "?") else alt[:1]
+    icode = " " if icode in ("", ".", "?") else icode[:1]
+    ch = (chain or " ")[:1]
+    return (f"{record:<6}{serial % 100000:>5} {name}{alt}{resname[:3]:>3} "
+            f"{ch}{resseq:>4}{icode}   "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}{occ:6.2f}{bf:6.2f}          "
+            f"{element[:2]:>2}\n")
+
+
+def write_pdb_from_cif(in_path: str, out_path: str, chain: str,
+                       bfactors: Dict[Tuple[str, int, str], float],
+                       missing: float, keep_others: bool,
+                       score_label: str = "conservacao") -> None:
+    """Converte um mmCIF em PDB, gravando o escore na coluna de B-factor.
+
+    Emite todos os atomos do primeiro modelo (nao so os CA) para que o cartoon
+    renderize. Limitado ao formato PDB: cadeias de 1 caractere e resseq <= 9999.
+    """
+    cols, rows = _read_cif_atom_site(in_path)
+    c_rec = _cif_col(cols, "_atom_site.group_PDB")
+    c_elem = _cif_col(cols, "_atom_site.type_symbol")
+    c_atom = _cif_col(cols, "_atom_site.label_atom_id", "_atom_site.auth_atom_id")
+    c_alt = _cif_col(cols, "_atom_site.label_alt_id")
+    c_comp = _cif_col(cols, "_atom_site.label_comp_id", "_atom_site.auth_comp_id")
+    c_ch = _cif_col(cols, "_atom_site.auth_asym_id", "_atom_site.label_asym_id")
+    c_seq = _cif_col(cols, "_atom_site.auth_seq_id", "_atom_site.label_seq_id")
+    c_ins = _cif_col(cols, "_atom_site.pdbx_PDB_ins_code")
+    c_x = _cif_col(cols, "_atom_site.Cartn_x")
+    c_y = _cif_col(cols, "_atom_site.Cartn_y")
+    c_z = _cif_col(cols, "_atom_site.Cartn_z")
+    c_occ = _cif_col(cols, "_atom_site.occupancy")
+    c_model = _cif_col(cols, "_atom_site.pdbx_PDB_model_num")
+    if None in (c_atom, c_comp, c_ch, c_seq, c_x, c_y, c_z):
+        raise ValueError(
+            f"o mmCIF {in_path} nao tem colunas _atom_site suficientes para "
+            "converter em PDB")
+    serial = 0
+    first_model: Optional[str] = None
+    with open(out_path, "w") as fout:
+        fout.write(
+            f"REMARK 500 B-FACTOR SUBSTITUIDO POR ESCORE DE "
+            f"{score_label.upper()} (msa2pdb.py)\n")
+        for r in rows:
+            if c_model is not None and c_model < len(r):
+                m = r[c_model]
+                if first_model is None:
+                    first_model = m
+                elif m != first_model:
+                    continue
+            try:
+                ch = r[c_ch]
+                comp = r[c_comp].upper()
+                rs = int(r[c_seq])
+                x, y, z = float(r[c_x]), float(r[c_y]), float(r[c_z])
+            except (IndexError, ValueError):
+                continue
+            icode = " "
+            if c_ins is not None and c_ins < len(r):
+                v = r[c_ins]
+                icode = " " if v in (".", "?") else v
+            key = (ch, rs, icode)
+            if ch == chain and key in bfactors:
+                bf = bfactors[key]
+            elif ch != chain and not keep_others:
+                continue
+            else:
+                bf = missing
+            serial += 1
+            record = "HETATM" if (c_rec is not None and c_rec < len(r)
+                                  and r[c_rec] == "HETATM") else "ATOM"
+            atom = r[c_atom] if c_atom < len(r) else ""
+            alt = r[c_alt] if (c_alt is not None and c_alt < len(r)) else " "
+            elem = r[c_elem] if (c_elem is not None and c_elem < len(r)) else ""
+            occ = 1.0
+            if c_occ is not None and c_occ < len(r):
+                try:
+                    occ = float(r[c_occ])
+                except ValueError:
+                    occ = 1.0
+            fout.write(_pdb_atom_line(record, serial, atom, alt, comp, ch, rs,
+                                      icode, x, y, z, occ, bf, elem))
+        fout.write("END\n")
+
+
 def write_structure(in_path: str, out_path: str, chain: str,
                     bfactors: Dict[Tuple[str, int, str], float],
                     missing: float, keep_others: bool,
-                    score_label: str = "conservacao") -> None:
-    if detect_structure_format(in_path) == "cif":
+                    score_label: str = "conservacao",
+                    out_format: str = "pdb") -> None:
+    """Grava a estrutura colorida. out_format 'pdb' (padrao) sempre gera PDB
+    (convertendo se a entrada for mmCIF); 'same' mantem o formato de entrada."""
+    in_fmt = detect_structure_format(in_path)
+    out_fmt = in_fmt if out_format == "same" else "pdb"
+    if out_fmt == "cif":
         write_cif(in_path, out_path, chain, bfactors, missing, keep_others,
                   score_label)
+    elif in_fmt == "cif":
+        write_pdb_from_cif(in_path, out_path, chain, bfactors, missing,
+                           keep_others, score_label)
     else:
         write_pdb(in_path, out_path, chain, bfactors, missing, keep_others,
                   score_label)
@@ -1238,6 +1339,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "valores gravados no B-factor, apenas a coloracao")
     p.add_argument("--no-scale-bar", action="store_true",
                    help="nao desenha a barra de escala de cores nos scripts")
+    p.add_argument("--out-format", choices=["pdb", "same"], default="pdb",
+                   help="formato da estrutura de saida: 'pdb' (padrao; converte "
+                        "mmCIF em PDB) ou 'same' (mantem o formato de entrada)")
     return p
 
 
@@ -1433,7 +1537,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               f"residuos invariantes: {n_inv}")
 
     # --- saidas ------------------------------------------------------------
-    struct_ext = ".cif" if detect_structure_format(args.structure) == "cif" else ".pdb"
+    in_fmt = detect_structure_format(args.structure)
+    out_fmt = in_fmt if args.out_format == "same" else "pdb"
+    struct_ext = ".cif" if out_fmt == "cif" else ".pdb"
     struct_out = f"{args.output_prefix}{struct_ext}"
     tsv_out = f"{args.output_prefix}_scores.tsv"
     pml_out = f"{args.output_prefix}.pml"
@@ -1456,7 +1562,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     scale_bar = not args.no_scale_bar
 
     write_structure(args.structure, struct_out, chain, bfactors, args.missing,
-                    not args.drop_other_chains, repr_pt)
+                    not args.drop_other_chains, repr_pt, args.out_format)
     write_scores_table(tsv_out, rows)
     write_pymol_script(pml_out, struct_out, chain, args.missing, args.metric,
                        args.palette, b_lo, b_hi, score_lo, score_hi, scale_bar,
